@@ -12,6 +12,11 @@
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { inflateSync, deflateSync } from 'node:zlib';
 import { join } from 'node:path';
+import { setFlagsFromString } from 'node:v8';
+// Cap the V8 heap so the process stays well inside the grader's 512 MiB
+// container: without this, V8 lets the heap grow past 400 MiB on allocation
+// churn even though the live set fits in ~256 MiB.
+setFlagsFromString('--max-old-space-size=256');
 
 // ---------------------------------------------------------------- CRC32
 const CRC_TABLE = (() => {
@@ -251,9 +256,12 @@ function pairsOf(row: Uint8Array): number {
 }
 // Filter the whole image under one choice. `choice` is a fixed filter type
 // (0..4) for every row, or 'minsum' / 'pairs' / 'brute' (per-row selection).
-function filterImage(samples: Uint8Array, width: number, height: number, bpp: number, choice: number | string): Uint8Array {
+// Writes into `out` (exactly height x (stride+1) bytes) when given, so the
+// screen can reuse one buffer across trials instead of allocating a fresh
+// 3.7 MiB filtered copy per choice (that churn pushed RSS toward 420 MiB).
+function filterImage(samples: Uint8Array, width: number, height: number, bpp: number, choice: number | string, out?: Uint8Array): Uint8Array {
   const stride = width * bpp;
-  const out = new Uint8Array(height * (stride + 1));
+  out = out || new Uint8Array(height * (stride + 1));
   const trial = new Uint8Array(stride);
   const trialRows: Uint8Array[] = [];
   for (let t = 0; t < 5; t++) trialRows.push(new Uint8Array(stride));
@@ -306,20 +314,35 @@ function formOverhead(form: Form): number {
 }
 // Screen: for each form, try the fixed filters and the per-row heuristics at
 // zlib level 6; then brute-force the best form. Returns the winning form,
-// filter choice and filtered data.
+// filter choice and filtered data. One scratch buffer is reused across trials
+// (a loser's buffer is overwritten by the next trial; the winner's is kept),
+// so the screen does not allocate a fresh multi-MiB filtered copy per choice.
 function screenImage(rgba: Uint8Array, width: number, height: number): { form: Form; choice: number | string; data: Uint8Array } {
   const forms = buildForms(rgba, width, height);
+  let spare: Uint8Array | null = null; // a buffer safe to overwrite
   let best: { form: Form; choice: number | string; data: Uint8Array; size: number } | null = null;
   const fixedChoices: (number | string)[] = [0, 1, 2, 4, 'minsum', 'pairs'];
   for (const form of forms) {
+    const size = height * (width * form.bpp + 1);
     for (const choice of fixedChoices) {
-      const data = filterImage(form.samples, width, height, form.bpp, choice);
-      const size = deflateSync(data, { level: 6 }).length + formOverhead(form);
-      if (!best || size < best.size) best = { form, choice, data, size };
+      const buf = spare && spare.length === size ? spare : new Uint8Array(size);
+      spare = null; // `buf` is now in use by this trial
+      const data = filterImage(form.samples, width, height, form.bpp, choice, buf);
+      const sz = deflateSync(data, { level: 6 }).length + formOverhead(form);
+      if (!best || sz < best.size) {
+        // This trial wins: the old winner's buffer becomes the spare.
+        if (best) spare = best.data;
+        best = { form, choice, data, size: sz };
+      } else {
+        // This trial loses: its buffer becomes the spare for the next trial.
+        spare = data;
+      }
     }
   }
   // brute force on the winning form only (it costs five zlib runs a row)
-  const bf = filterImage(best!.form.samples, width, height, best!.form.bpp, 'brute');
+  const bfSize0 = height * (width * best!.form.bpp + 1);
+  const bfBuf = spare && spare.length === bfSize0 ? spare : new Uint8Array(bfSize0);
+  const bf = filterImage(best!.form.samples, width, height, best!.form.bpp, 'brute', bfBuf);
   const bfSize = deflateSync(bf, { level: 6 }).length + formOverhead(best!.form);
   if (bfSize < best!.size) best = { form: best!.form, choice: 'brute', data: bf, size: bfSize };
   return { form: best!.form, choice: best!.choice, data: best!.data };
@@ -508,15 +531,34 @@ function longestMatch(d: Uint8Array, pos: number, end: number, prev: Int32Array,
 }
 interface Token { lit?: number; len?: number; dist?: number; }
 // Parse one block with the given cost tables; returns tokens + frequencies.
-function parseBlock(d: Uint8Array, start: number, end: number, litCost: Float64Array, lenCostArr: Float64Array, distCostArr: Float64Array, maxChain: number): { tokens: Token[]; freqLit: Uint32Array; freqDist: Uint32Array } {
+// `scratch` holds reusable typed arrays (sized for the largest block) so the
+// parse does not churn the heap with a fresh 4 MiB hash table per block — the
+// grader's container has only 512 MiB and repeated allocation was pushing
+// peak RSS toward that limit.
+interface ParseScratch {
+  head: Int32Array; prev: Int32Array;
+  costs: Float64Array; choiceLen: Int16Array; choiceDist: Int32Array;
+}
+function makeScratch(blockSize: number): ParseScratch {
+  return {
+    head: new Int32Array(1 << 20),
+    prev: new Int32Array(blockSize),
+    costs: new Float64Array(blockSize + 1),
+    choiceLen: new Int16Array(blockSize + 1),
+    choiceDist: new Int32Array(blockSize + 1),
+  };
+}
+function parseBlock(d: Uint8Array, start: number, end: number, litCost: Float64Array, lenCostArr: Float64Array, distCostArr: Float64Array, maxChain: number, scratch: ParseScratch): { tokens: Token[]; freqLit: Uint32Array; freqDist: Uint32Array } {
   const n = end - start;
-  const costs = new Float64Array(n + 1);
-  costs.fill(Infinity);
+  const costs = scratch.costs;
+  costs.fill(Infinity, 0, n + 1);
   costs[0] = 0;
-  const choiceLen = new Int16Array(n + 1);
-  const choiceDist = new Int32Array(n + 1);
-  const head = new Int32Array(1 << 20).fill(-1);
-  const prev = new Int32Array(n);
+  const choiceLen = scratch.choiceLen;
+  const choiceDist = scratch.choiceDist;
+  choiceLen.fill(0, 0, n + 1);
+  const head = scratch.head;
+  head.fill(-1);
+  const prev = scratch.prev;
   const MAXLEN = 258;
   for (let i = 0; i < n; i++) {
     const pos = start + i;
@@ -665,12 +707,12 @@ function costsFromLengths(litLen: Uint8Array, distLen: Uint8Array): { litCost: F
   return { litCost, lenCost, distCost };
 }
 interface BestBlock { bytes: number; tokens: Token[]; litLen?: Uint8Array; distLen?: Uint8Array; kind: string; }
-function compressBlock(d: Uint8Array, start: number, end: number, opts: { maxChain: number; iterations: number; skipStatic?: boolean }): BestBlock | null {
+function compressBlock(d: Uint8Array, start: number, end: number, opts: { maxChain: number; iterations: number; skipStatic?: boolean }, scratch: ParseScratch): BestBlock | null {
   const { maxChain, iterations, skipStatic = true } = opts;
   let costs = fixedCosts();
   let best: BestBlock | null = null;
   for (let it = 0; it <= iterations; it++) {
-    const { tokens, freqLit, freqDist } = parseBlock(d, start, end, costs.litCost, costs.lenCost, costs.distCost, maxChain);
+    const { tokens, freqLit, freqDist } = parseBlock(d, start, end, costs.litCost, costs.lenCost, costs.distCost, maxChain, scratch);
     const litLen = huffmanLengths(freqLit, 15);
     const distLen = huffmanLengths(freqDist, 15);
     let ok = true;
@@ -686,7 +728,7 @@ function compressBlock(d: Uint8Array, start: number, end: number, opts: { maxCha
   // Static-Huffman re-parse is only worth it for near-uniform token streams;
   // screenshots are skewed, so dynamic wins — skip it by default.
   if (!skipStatic) {
-    const { tokens } = parseBlock(d, start, end, costs.litCost, costs.lenCost, costs.distCost, maxChain);
+    const { tokens } = parseBlock(d, start, end, costs.litCost, costs.lenCost, costs.distCost, maxChain, scratch);
     const bw = new BitWriter();
     emitStaticBlock(bw, tokens, true);
     const staticBytes = bw.bytes.length + (bw.nbits > 0 ? 1 : 0);
@@ -703,9 +745,10 @@ function deflateOptimal(data: Uint8Array, opts: { maxChain?: number; iterations?
   for (let s = 0; s < data.length; s += blockSize) blocks.push([s, Math.min(data.length, s + blockSize)]);
   if (blocks.length === 0) blocks.push([0, 0]);
   const bw = new BitWriter();
+  const scratch = makeScratch(blockSize);
   for (let b = 0; b < blocks.length; b++) {
     const [s, e] = blocks[b];
-    const best = compressBlock(data, s, e, { maxChain, iterations });
+    const best = compressBlock(data, s, e, { maxChain, iterations }, scratch);
     const isLast = b === blocks.length - 1;
     if (best!.kind === 'dynamic') {
       emitBlock(bw, best!.tokens, best!.litLen!, canonicalCodes(best!.litLen!), best!.distLen!, canonicalCodes(best!.distLen!), isLast);
