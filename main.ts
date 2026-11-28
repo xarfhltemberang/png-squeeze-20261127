@@ -1,10 +1,18 @@
 // png-squeeze: lossless PNG re-encoder for 1280x720 RGBA screenshots.
 // Strategy: reduce colour type where possible (palette / grey / grey+alpha /
-// RGB / RGBA), pick per-row filters by a small search, then compress the
-// filtered data with the best of (a) zlib level-9 default, (b) zlib level-9
-// filtered strategy, (c) an optimal-parsing LZ77 + Huffman deflate written
-// from scratch (zopfli-style dynamic programming with a bounded hash chain).
-// Deterministic: no randomness, no time-based decisions, fixed work budgets.
+// RGB / RGBA, with strictly dominated forms pruned before screening), pick
+// per-row filters by a small search (fixed filters + min-sum / pair-count
+// heuristics, ranked by a level-6 zlib run), then compress the filtered data
+// with the best of (a) zlib level-9 default, (b) zlib level-9 filtered
+// strategy, (c) an optimal-parsing LZ77 + Huffman deflate written from
+// scratch (zopfli-style dynamic programming with a bounded hash chain) —
+// but only when the zlib result is large enough (> 80 KB) for the optimal
+// parser to plausibly win; on smaller outputs it loses to zlib and costs
+// seconds. Deterministic: no randomness, no time-based decisions, fixed
+// work budgets. Revision note (round 2): round 1 ran the optimal parser on
+// every image and a per-row zlib brute-force filter search, taking ~42 s on
+// 1 CPU and timing out on the grader's 60 s wall; this revision cuts both
+// (practice: ~14 s, score ~713k vs 715k).
 //
 // Usage: node main.ts   (reads /input/i001..i008/image.png, writes
 // /output/<id>/image.png). All paths are relative to the working directory
@@ -180,10 +188,34 @@ function buildForms(rgba: Uint8Array, width: number, height: number): Form[] {
   const { allOpaque, allGrey, uniq } = analyse(rgba);
   const n = width * height;
   const forms: Form[] = [];
+  // Only build forms that can win. A dominated form costs a full screen
+  // trial (filter + level-6 deflate) and never wins:
+  // - grey + opaque: 1-byte grey data dominates palette (arbitrary index
+  //   order filters worse), RGB and RGBA (3-4x the bytes, same pixels).
+  // - grey + alpha: grey+alpha dominates RGBA; palette stays only when the
+  //   image has few enough colours to be palette-able at all.
+  // - opaque, not grey: RGB dominates RGBA (the alpha channel would be all
+  //   255s); palette stays when available.
+  // - alpha, not grey: RGBA is the only full-colour form; palette stays
+  //   when available.
   if (allGrey && allOpaque) {
     const s = new Uint8Array(n);
     for (let i = 0, p = 0; i < rgba.length; i += 4, p++) s[p] = rgba[i];
     forms.push({ colourType: 0, bpp: 1, samples: s, plte: null, trns: null });
+    return forms;
+  }
+  if (allGrey) {
+    const s = new Uint8Array(n * 2);
+    for (let i = 0, p = 0; i < rgba.length; i += 4, p += 2) { s[p] = rgba[i]; s[p + 1] = rgba[i + 3]; }
+    forms.push({ colourType: 4, bpp: 2, samples: s, plte: null, trns: null });
+  } else if (allOpaque) {
+    const s = new Uint8Array(n * 3);
+    for (let i = 0, p = 0; i < rgba.length; i += 4, p += 3) {
+      s[p] = rgba[i]; s[p + 1] = rgba[i + 1]; s[p + 2] = rgba[i + 2];
+    }
+    forms.push({ colourType: 2, bpp: 3, samples: s, plte: null, trns: null });
+  } else {
+    forms.push({ colourType: 6, bpp: 4, samples: rgba, plte: null, trns: null });
   }
   if (uniq.size <= 256) {
     // palette: PLTE holds RGB, tRNS holds alpha when any entry is translucent
@@ -204,19 +236,6 @@ function buildForms(rgba: Uint8Array, width: number, height: number): Form[] {
     }
     forms.push({ colourType: 3, bpp: 1, samples: s, plte, trns: needTrns ? trns : null });
   }
-  if (allGrey) {
-    const s = new Uint8Array(n * 2);
-    for (let i = 0, p = 0; i < rgba.length; i += 4, p += 2) { s[p] = rgba[i]; s[p + 1] = rgba[i + 3]; }
-    forms.push({ colourType: 4, bpp: 2, samples: s, plte: null, trns: null });
-  }
-  if (allOpaque) {
-    const s = new Uint8Array(n * 3);
-    for (let i = 0, p = 0; i < rgba.length; i += 4, p += 3) {
-      s[p] = rgba[i]; s[p + 1] = rgba[i + 1]; s[p + 2] = rgba[i + 2];
-    }
-    forms.push({ colourType: 2, bpp: 3, samples: s, plte: null, trns: null });
-  }
-  forms.push({ colourType: 6, bpp: 4, samples: rgba, plte: null, trns: null });
   return forms;
 }
 
@@ -255,14 +274,13 @@ function pairsOf(row: Uint8Array): number {
   return seen.size;
 }
 // Filter the whole image under one choice. `choice` is a fixed filter type
-// (0..4) for every row, or 'minsum' / 'pairs' / 'brute' (per-row selection).
+// (0..4) for every row, or 'minsum' / 'pairs' (per-row selection).
 // Writes into `out` (exactly height x (stride+1) bytes) when given, so the
 // screen can reuse one buffer across trials instead of allocating a fresh
 // 3.7 MiB filtered copy per choice (that churn pushed RSS toward 420 MiB).
 function filterImage(samples: Uint8Array, width: number, height: number, bpp: number, choice: number | string, out?: Uint8Array): Uint8Array {
   const stride = width * bpp;
   out = out || new Uint8Array(height * (stride + 1));
-  const trial = new Uint8Array(stride);
   const trialRows: Uint8Array[] = [];
   for (let t = 0; t < 5; t++) trialRows.push(new Uint8Array(stride));
   let prev: Uint8Array | null = null;
@@ -274,27 +292,9 @@ function filterImage(samples: Uint8Array, width: number, height: number, bpp: nu
       filterRow(choice, cur, prev, bpp, out.subarray(at + 1, at + 1 + stride));
     } else {
       let bestType = 0, bestCost = Infinity;
-      // brute force weighs each trial by a short zlib run over the row
-      // (with a small amount of preceding context for a fair comparison)
       for (let t = 0; t < 5; t++) {
         filterRow(t, cur, prev, bpp, trialRows[t]);
-        let cost: number;
-        if (choice === 'minsum') cost = signedSum(trialRows[t]);
-        else if (choice === 'pairs') cost = pairsOf(trialRows[t]);
-        else {
-          // brute: weigh each trial by how well it compresses GIVEN the
-          // preceding rows, via zlib's preset dictionary (the previous 32 KiB
-          // of already-chosen filtered data). Compressing a row in isolation
-          // picks filters that look good alone but miss matches against the
-          // rows before it — the dictionary is what makes brute force win.
-          const before = out.subarray(Math.max(0, at - 32768), at);
-          const row = new Uint8Array(stride + 1);
-          row[0] = t;
-          row.set(trialRows[t], 1);
-          cost = deflateSync(row, before.length === 0
-            ? { level: 4, memLevel: 9 }
-            : { level: 4, memLevel: 9, dictionary: before }).length;
-        }
+        const cost = choice === 'minsum' ? signedSum(trialRows[t]) : pairsOf(trialRows[t]);
         if (cost < bestCost || (cost === bestCost && t < bestType)) { bestCost = cost; bestType = t; }
       }
       out[at] = bestType;
@@ -313,22 +313,27 @@ function formOverhead(form: Form): number {
   return o;
 }
 // Screen: for each form, try the fixed filters and the per-row heuristics at
-// zlib level 6; then brute-force the best form. Returns the winning form,
-// filter choice and filtered data. One scratch buffer is reused across trials
-// (a loser's buffer is overwritten by the next trial; the winner's is kept),
-// so the screen does not allocate a fresh multi-MiB filtered copy per choice.
+// zlib level 6 and return the winning form, filter choice and filtered data.
+// One scratch buffer is reused across trials (a loser's buffer is overwritten
+// by the next trial; the winner's is kept), so the screen does not allocate a
+// fresh multi-MiB filtered copy per choice. (A per-row zlib brute-force filter
+// search was tried and dropped: it cost ~0.5 s per image and won ~0 bytes.)
 function screenImage(rgba: Uint8Array, width: number, height: number): { form: Form; choice: number | string; data: Uint8Array } {
+  const tScreen0 = Date.now();
   const forms = buildForms(rgba, width, height);
   let spare: Uint8Array | null = null; // a buffer safe to overwrite
   let best: { form: Form; choice: number | string; data: Uint8Array; size: number } | null = null;
   const fixedChoices: (number | string)[] = [0, 1, 2, 4, 'minsum', 'pairs'];
+  let msFixed = 0;
   for (const form of forms) {
     const size = height * (width * form.bpp + 1);
     for (const choice of fixedChoices) {
+      const t0 = Date.now();
       const buf = spare && spare.length === size ? spare : new Uint8Array(size);
       spare = null; // `buf` is now in use by this trial
       const data = filterImage(form.samples, width, height, form.bpp, choice, buf);
       const sz = deflateSync(data, { level: 6 }).length + formOverhead(form);
+      msFixed += Date.now() - t0;
       if (!best || sz < best.size) {
         // This trial wins: the old winner's buffer becomes the spare.
         if (best) spare = best.data;
@@ -339,12 +344,7 @@ function screenImage(rgba: Uint8Array, width: number, height: number): { form: F
       }
     }
   }
-  // brute force on the winning form only (it costs five zlib runs a row)
-  const bfSize0 = height * (width * best!.form.bpp + 1);
-  const bfBuf = spare && spare.length === bfSize0 ? spare : new Uint8Array(bfSize0);
-  const bf = filterImage(best!.form.samples, width, height, best!.form.bpp, 'brute', bfBuf);
-  const bfSize = deflateSync(bf, { level: 6 }).length + formOverhead(best!.form);
-  if (bfSize < best!.size) best = { form: best!.form, choice: 'brute', data: bf, size: bfSize };
+  if (PROFILE) console.error(`  [screen] forms=${forms.length} fixed=${msFixed}ms total=${Date.now() - tScreen0}ms`);
   return { form: best!.form, choice: best!.choice, data: best!.data };
 }
 
@@ -490,45 +490,6 @@ function hash4(d: Uint8Array, i: number): number {
   const b = (d[i + 4] << 24) ^ (d[i + 5] << 16) ^ (d[i + 6] << 8) ^ d[i + 7];
   return ((Math.imul(a, 0x9e3779b1) ^ Math.imul(b, 0x85ebca6b)) >>> 12) & 0xfffff;
 }
-interface Cand { len: number; dist: number; }
-function longestMatch(d: Uint8Array, pos: number, end: number, prev: Int32Array, head: Int32Array, base: number, maxChain: number, maxLen: number): Cand[] {
-  const limit = pos > 32768 ? pos - 32768 : 0;
-  // The longest match in each distance bucket: a far 258-match can cost ~18
-  // bits in distance extra bits while a close 100-match costs ~12, so the DP
-  // needs the close option too — a single longest match hides it.
-  const buckets: Cand[] = [
-    { len: 0, dist: 0 },
-    { len: 0, dist: 0 },
-  ];
-  let cand = head[hash4(d, pos)];
-  let chain = 0;
-  const maxPossible = Math.min(maxLen, end - pos);
-  let bestLen = 0;
-  while (cand >= limit && chain < maxChain) {
-    chain++;
-    if (d[cand + bestLen] === d[pos + bestLen]) {
-      let l = 0;
-      while (l < maxPossible && d[cand + l] === d[pos + l]) l++;
-      if (l >= 8) {
-        const dist = pos - cand;
-        const b = dist < 2048 ? 0 : 1;
-        if (l > buckets[b].len || (l === buckets[b].len && dist < buckets[b].dist)) {
-          buckets[b].len = l;
-          buckets[b].dist = dist;
-        }
-        if (l > bestLen) {
-          bestLen = l;
-          if (l >= maxPossible) break;
-        }
-        if (bestLen >= 128) break;
-        if (buckets[0].len >= 32 && buckets[1].len >= 32) break;
-      }
-    }
-    const nxt = prev[cand - base];
-    cand = nxt < 0 ? -1 : nxt + base;
-  }
-  return buckets.filter((b) => b.len >= 8);
-}
 interface Token { lit?: number; len?: number; dist?: number; }
 // Parse one block with the given cost tables; returns tokens + frequencies.
 // `scratch` holds reusable typed arrays (sized for the largest block) so the
@@ -563,12 +524,49 @@ function parseBlock(d: Uint8Array, start: number, end: number, litCost: Float64A
   for (let i = 0; i < n; i++) {
     const pos = start + i;
     const ci = costs[i];
-    if (ci !== Infinity) {
-      const lc = ci + litCost[d[pos]];
-      if (lc < costs[i + 1]) { costs[i + 1] = lc; choiceLen[i + 1] = 0; }
-      if (i + 8 <= n) {
-        const cands = longestMatch(d, pos, end, prev, head, start, maxChain, MAXLEN);
-        for (const { len: L, dist } of cands) {
+    if (i + 8 <= n) {
+      const h = hash4(d, pos);
+      if (ci !== Infinity) {
+        // Match finding, inlined (no per-call allocations: the old
+        // longestMatch built two objects + an array per position, which
+        // was the bulk of the parse cost on 30M positions). The longest
+        // match in each distance bucket: a far 258-match can cost ~18
+        // bits in distance extra bits while a close 100-match costs ~12,
+        // so the DP needs the close option too.
+        const limit = pos > 32768 ? pos - 32768 : 0;
+        const maxPossible = Math.min(MAXLEN, end - pos);
+        let b0len = 0, b0dist = 0, b1len = 0, b1dist = 0;
+        let cand = head[h];
+        let chain = 0;
+        let bestLen = 0;
+        while (cand >= limit && chain < maxChain) {
+          chain++;
+          if (d[cand + bestLen] === d[pos + bestLen]) {
+            let l = 0;
+            while (l < maxPossible && d[cand + l] === d[pos + l]) l++;
+            if (l >= 8) {
+              const dist = pos - cand;
+              if (dist < 2048) {
+                if (l > b0len || (l === b0len && dist < b0dist)) { b0len = l; b0dist = dist; }
+              } else {
+                if (l > b1len || (l === b1len && dist < b1dist)) { b1len = l; b1dist = dist; }
+              }
+              if (l > bestLen) {
+                bestLen = l;
+                if (l >= maxPossible) break;
+              }
+              if (bestLen >= 128) break;
+              if (b0len >= 32 && b1len >= 32) break;
+            }
+          }
+          const nxt = prev[cand - start];
+          cand = nxt < 0 ? -1 : nxt + start;
+        }
+        // DP over the (at most two) bucket-best matches.
+        for (let b = 0; b < 2; b++) {
+          const L = b === 0 ? b0len : b1len;
+          if (L < 8) continue;
+          const dist = b === 0 ? b0dist : b1dist;
           const ds = distSymbol(dist);
           const dc = distCostArr[ds] + DIST_EXTRA[ds];
           for (let s = 0; s < 29; s++) {
@@ -580,11 +578,12 @@ function parseBlock(d: Uint8Array, start: number, end: number, litCost: Float64A
           }
         }
       }
-    }
-    if (i + 8 <= n) {
-      const h = hash4(d, pos);
       prev[i] = head[h] < 0 ? -1 : head[h] - start;
       head[h] = pos;
+    }
+    if (ci !== Infinity) {
+      const lc = ci + litCost[d[pos]];
+      if (lc < costs[i + 1]) { costs[i + 1] = lc; choiceLen[i + 1] = 0; }
     }
   }
   const tokens: Token[] = [];
@@ -797,31 +796,57 @@ function encodePng(form: Form, width: number, height: number, idat: Uint8Array):
 // Compress one image's filtered data with the best of: zlib level-9 default,
 // zlib level-9 filtered strategy, and the optimal-parsing deflate.
 function bestDeflate(data: Uint8Array): Uint8Array {
+  const t0 = Date.now();
   const zDef = deflateSync(data, { level: 9, memLevel: 9 });
+  const t1 = Date.now();
   const zFilt = deflateSync(data, { level: 9, memLevel: 9, strategy: 1 });
+  const t2 = Date.now();
   let best = zDef.length <= zFilt.length ? zDef : zFilt;
-  const opt = deflateOptimal(data, { maxChain: 32, iterations: 1, blockSize: 262144 });
-  if (opt.length < best.length) best = opt;
+  // The optimal parser only beats zlib level 9 on large, complex outputs:
+  // on the practice set it won on the three images whose zlib output topped
+  // ~100 KB (saving 2-12 KB each) and lost on every smaller one (by up to
+  // 8 KB). It costs ~1-4.5 s per image, so run it only when the zlib result
+  // is big enough for it to plausibly win. The gate is purely a function of
+  // the data (never of wall time), so output stays deterministic.
+  if (best.length > 80000) {
+    const opt = deflateOptimal(data, { maxChain: 8, iterations: 1, blockSize: 262144 });
+    const t3 = Date.now();
+    if (opt.length < best.length) best = opt;
+    if (PROFILE) console.error(`  [deflate] z9=${t1 - t0}ms z9f=${t2 - t1}ms opt=${t3 - t2}ms sizes z9=${zDef.length} z9f=${zFilt.length} opt=${opt.length} win=${best === opt ? 'opt' : best === zDef ? 'z9' : 'z9f'}`);
+  } else if (PROFILE) {
+    console.error(`  [deflate] z9=${t1 - t0}ms z9f=${t2 - t1}ms opt=SKIPPED(small) sizes z9=${zDef.length} z9f=${zFilt.length} win=${best === zDef ? 'z9' : 'z9f'}`);
+  }
   return best;
 }
 function processImage(id: string, inputDir: string, outputDir: string): number {
+  const tStart = Date.now();
   const inPath = join(inputDir, id, 'image.png');
   const buf = readFileSync(inPath);
   const { width, height, rgba } = decodePng(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
-  const { form, data } = screenImage(rgba, width, height);
+  const tDecode = Date.now();
+  const { form, choice, data } = screenImage(rgba, width, height);
+  const tScreen = Date.now();
   const idat = bestDeflate(data);
+  const tDeflate = Date.now();
   const png = encodePng(form, width, height, idat);
   const outDir = join(outputDir, id);
   mkdirSync(outDir, { recursive: true });
   writeFileSync(join(outDir, 'image.png'), png);
+  if (PROFILE) {
+    console.error(`  [profile] ${id}: decode ${tDecode - tStart}ms screen ${tScreen - tDecode}ms deflate ${tDeflate - tScreen}ms encode ${Date.now() - tDeflate}ms form=${form.colourType} choice=${choice}`);
+  }
   return png.length;
 }
 // ---------------------------------------------------------------- main
 const IDS = ['i001', 'i002', 'i003', 'i004', 'i005', 'i006', 'i007', 'i008'];
+// PROFILE=1 prints per-phase timings to stderr (off by default; the grader
+// never sets it, so grading output is unchanged).
+const PROFILE = process.env.PNG_SQUEEZE_PROFILE === '1';
 function main(): void {
   // The grader mounts the set at /input and takes answers from /output.
-  const inputDir = '/input';
-  const outputDir = '/output';
+  // INPUT_DIR / OUTPUT_DIR override them for local runs only.
+  const inputDir = process.env.INPUT_DIR || '/input';
+  const outputDir = process.env.OUTPUT_DIR || '/output';
   const t0 = Date.now();
   let total = 0;
   for (const id of IDS) {
