@@ -844,9 +844,11 @@ const IDS = ['i001', 'i002', 'i003', 'i004', 'i005', 'i006', 'i007', 'i008'];
 const PROFILE = process.env.PNG_SQUEEZE_PROFILE === '1';
 function main(): void {
   // The grader mounts the set at /input and takes answers from /output.
-  // INPUT_DIR / OUTPUT_DIR override them for local runs only.
-  const inputDir = process.env.INPUT_DIR || '/input';
-  const outputDir = process.env.OUTPUT_DIR || '/output';
+  // grade-local --driver process instead passes the mounts through
+  // MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR; INPUT_DIR / OUTPUT_DIR are a
+  // manual override for local runs. Defaults are the grader's paths.
+  const inputDir = process.env.MAKEFUN_INPUT_DIR || process.env.INPUT_DIR || '/input';
+  const outputDir = process.env.MAKEFUN_OUTPUT_DIR || process.env.OUTPUT_DIR || '/output';
   const t0 = Date.now();
   let total = 0;
   for (const id of IDS) {
